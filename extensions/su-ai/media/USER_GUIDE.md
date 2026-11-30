@@ -120,8 +120,8 @@ su 使用**同一套** Base URL + API Key，可配置多个模型 id：
 
 - `Su › Agent: Max Steps`：单轮最大工具步数（`0`=兼容旧行为，但仍受保护）
 - `Su › Agent: Max Auto Continues`：计划自动续跑次数（默认 8）
-- `Su › Agent: Max No Progress Rounds`：连续无进展暂停阈值（默认 3）
-- `Su › Agent: Detect Repeated Tools`：启用重复工具检测
+- `Su › Agent: Max No Progress Rounds`：连续「相同工具+相同参数」达到该次数才暂停（默认 6；不同搜索/读文件不算）
+- `Su › Agent: Detect Repeated Tools`：启用上述死循环检测；暂停后 Chat 会出现 **继续** 按钮
 - `Su › Ask: Max Steps`：Ask 只读工具步数（默认 100）  
 
 - `Su › Agent: Enable Terminal`：是否允许 `run_terminal`（仍需确认）

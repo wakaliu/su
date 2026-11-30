@@ -100,7 +100,8 @@ type WebviewToExt =
       freeText: string;
     }
   | { type: 'buildPlan'; markdown: string }
-  | { type: 'viewPlan'; markdown: string };
+  | { type: 'viewPlan'; markdown: string }
+  | { type: 'continueAgent' };
 
 type ExtToWebview =
   | {
@@ -139,7 +140,20 @@ type ExtToWebview =
   | { type: 'assistantDelta'; text: string }
   | { type: 'assistantDone' }
   | { type: 'tool'; text: string }
-  | { type: 'progress'; text: string }
+  | {
+      type: 'progress';
+      text: string;
+      progress?: {
+        phase: string;
+        round: number;
+        toolSteps: number;
+        summary: string;
+        currentPath?: string;
+        planStep?: string;
+        elapsedMs?: number;
+        pendingDiffs?: number;
+      };
+    }
   | { type: 'planCard'; revision: string; markdown: string }
   | { type: 'planCardSync'; revision: string; markdown: string }
   | {
@@ -169,6 +183,7 @@ type ExtToWebview =
     }
   | { type: 'error'; message: string }
   | { type: 'stopped' }
+  | { type: 'agentPaused'; reason: string; summary: string }
   | {
       type: 'skills';
       skills: Array<{ id: string; name: string; description: string; source: string }>;
@@ -563,6 +578,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       case 'viewPlan':
         await this.viewPlan(raw.markdown);
+        break;
+      case 'continueAgent':
+        await this.continuePausedAgent();
         break;
       case 'listSkills':
         this.post({
@@ -1095,6 +1113,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
+   * Resume after ProgressGuard / max-steps pause — new turn with a nudge to change approach.
+   */
+  private async continuePausedAgent(): Promise<void> {
+    if (this.streaming || this.abort) {
+      void vscode.window.showWarningMessage('当前正在生成，请先停止后再继续。');
+      return;
+    }
+    await this.setMode('agent');
+    await this.handleSend(
+      '请继续完成任务。不要重复刚才完全相同的工具调用；换路径、换查询或直接改文件推进。Keep/Reject 不阻断你。',
+      false,
+      'agent',
+    );
+  }
+
+  /**
    * Build: switch to Agent and execute the current plan markdown.
    */
   private async buildPlan(markdown: string): Promise<void> {
@@ -1267,6 +1301,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     cfg: { baseUrl: string; apiKey: string; model: string; timeoutMs: number },
   ): Promise<void> {
     let assistant = '';
+    let endReason: string | undefined;
     const contentText =
       typeof userContent === 'string'
         ? userContent
@@ -1279,6 +1314,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const continueUntilDone =
       /<su-plan>[\s\S]*?<\/su-plan>/i.test(contentText) ||
       /连续完成所有步骤|不要中途停下来等我说「继续」/.test(contentText) ||
+      /请继续|换(一个|种)?思路|不要重复/.test(contentText) ||
       (!!this.activeSession.planDraft && /^(继续|continue)\b/i.test(contentText.trim()));
     try {
       await runAgent({
@@ -1294,7 +1330,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         continueUntilDone,
         onEvent: (ev) => {
           if (ev.type === 'progress') {
-            this.post({ type: 'progress', text: ev.text });
+            this.post({ type: 'progress', text: ev.text, progress: ev.progress });
           } else if (ev.type === 'tool') {
             this.post({ type: 'tool', text: ev.detail });
             this.emitDiffsChanged();
@@ -1302,7 +1338,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             assistant = assistant ? `${assistant}\n${ev.text}` : ev.text;
             this.post({ type: 'assistantDelta', text: ev.text });
           } else if (ev.type === 'done') {
-            this.activeSession.agentState = { phase: ev.progress?.phase || (ev.reason === 'completed' ? 'completed' : 'paused'), reason: ev.reason, summary: ev.summary, updatedAt: Date.now(), toolSteps: ev.progress?.toolSteps };
+            endReason = ev.reason;
+            this.activeSession.agentState = {
+              phase: ev.progress?.phase || (ev.reason === 'completed' ? 'completed' : 'paused'),
+              reason: ev.reason,
+              summary: ev.summary,
+              updatedAt: Date.now(),
+              toolSteps: ev.progress?.toolSteps,
+            };
             void this.persistStore();
             if (!assistant) {
               assistant = ev.summary;
@@ -1324,6 +1367,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.history = [...this.history, { role: 'assistant', content: assistant }];
       await this.saveHistory();
       this.post({ type: 'assistantDone' });
+      if (
+        endReason === 'no_progress' ||
+        endReason === 'max_steps' ||
+        endReason === 'repeated_tool_calls' ||
+        endReason === 'max_auto_continues'
+      ) {
+        this.post({
+          type: 'agentPaused',
+          reason: endReason,
+          summary: this.activeSession.agentState?.summary || assistant.slice(0, 400),
+        });
+      }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       if (message === '已停止生成') {
@@ -1551,6 +1606,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     .perm-card.done { opacity: 0.85; }
     .perm-card.done .perm-actions { display: none; }
+    .pause-card {
+      align-self: stretch; border: 1px solid color-mix(in srgb, #e2a106 45%, var(--border));
+      border-radius: 10px; padding: 10px 12px;
+      background: color-mix(in srgb, #e2a106 12%, var(--bg));
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .pause-card .pause-title { font-size: 12px; font-weight: 650; color: var(--fg); }
+    .pause-card .pause-body { font-size: 12px; color: var(--muted); white-space: pre-wrap; line-height: 1.45; }
+    .pause-card .pause-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pause-card .pause-actions button {
+      font-size: 12px; padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--btn2-bg); color: var(--btn2-fg); cursor: pointer;
+    }
+    .pause-card .pause-actions button.primary {
+      background: var(--btn-bg); color: var(--btn-fg); border-color: transparent; font-weight: 600;
+    }
+    .pause-card.done { opacity: 0.85; }
+    .pause-card.done .pause-actions { display: none; }
     .fb-card {
       align-self: stretch; border: 1px solid color-mix(in srgb, var(--link) 35%, var(--border));
       border-radius: 10px; padding: 12px 12px 10px;
@@ -2319,6 +2392,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!liveProgress || !liveProgressText) return;
       if (typeof on === 'boolean') liveProgress.classList.toggle('on', on);
       if (text) liveProgressText.textContent = text;
+    }
+
+    function formatAgentProgress(msg) {
+      const p = msg && msg.progress;
+      if (!p) return msg && msg.text ? String(msg.text) : '';
+      const phaseLabels = { starting: '启动', inspecting: '检查', planning: '规划', editing: '修改', verifying: '验证', waiting_user: '等待用户', paused: '已暂停', completed: '完成', failed: '失败', cancelled: '已取消' };
+      const phase = phaseLabels[p.phase] || p.phase || '执行';
+      const parts = ['阶段：' + phase, '第 ' + (p.round || 0) + ' 轮', '工具步骤：' + (p.toolSteps || 0)];
+      if (p.elapsedMs >= 30000) parts.push('已等待 ' + Math.round(p.elapsedMs / 1000) + 's');
+      if (p.pendingDiffs != null) parts.push('待审 Diff：' + p.pendingDiffs);
+      if (p.planStep) parts.push('计划：' + p.planStep);
+      if (p.summary) parts.push(p.summary);
+      return parts.join(' · ');
     }
 
     function setStreaming(on) {
@@ -3150,6 +3236,47 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           finishAssistantMarkdown();
           setStreaming(false);
           break;
+        case 'agentPaused': {
+          clearEmpty();
+          messageCount++;
+          setLiveProgress('任务已暂停 — 可点继续', false);
+          const card = document.createElement('div');
+          card.className = 'msg pause-card';
+          const title = document.createElement('div');
+          title.className = 'pause-title';
+          title.textContent = '⏸ 任务已暂停（未完成）';
+          const body = document.createElement('div');
+          body.className = 'pause-body';
+          body.textContent = msg.summary || '检测到可能的重复操作。已有改动已保留，可继续或结束。';
+          const actions = document.createElement('div');
+          actions.className = 'pause-actions';
+          const bGo = document.createElement('button');
+          bGo.type = 'button';
+          bGo.className = 'primary';
+          bGo.textContent = '继续';
+          bGo.addEventListener('click', () => {
+            if (streaming) return;
+            card.classList.add('done');
+            body.textContent = '已请求继续…';
+            setMode('agent');
+            vscode.postMessage({ type: 'continueAgent' });
+          });
+          const bStop = document.createElement('button');
+          bStop.type = 'button';
+          bStop.textContent = '结束';
+          bStop.addEventListener('click', () => {
+            card.classList.add('done');
+            body.textContent = '已结束本轮。需要时再发新消息即可。';
+          });
+          actions.appendChild(bGo);
+          actions.appendChild(bStop);
+          card.appendChild(title);
+          card.appendChild(body);
+          card.appendChild(actions);
+          thread.appendChild(card);
+          thread.scrollTop = thread.scrollHeight;
+          break;
+        }
         case 'error':
           setStreaming(false);
           setLiveProgress('', false);

@@ -356,15 +356,15 @@
         },
         "su.agent.maxNoProgressRounds": {
           "type": "number",
-          "default": 3,
-          "minimum": 1,
+          "default": 6,
+          "minimum": 2,
           "maximum": 20,
-          "description": "连续无有效进展后暂停 Agent 的轮次阈值。"
+          "description": "连续「相同工具+相同参数」且无写文件改动达到该次数后暂停 Agent（不同搜索/读文件不算无进展）。"
         },
         "su.agent.detectRepeatedTools": {
           "type": "boolean",
           "default": true,
-          "description": "检测重复工具调用并在无进展时暂停 Agent。"
+          "description": "检测连续相同工具调用；仅真正死循环时暂停（可点继续）。"
         },
         "su.agent.enableTerminal": {
           "type": "boolean",

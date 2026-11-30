@@ -33,7 +33,8 @@ export async function runAgent(opts: AgentRunOptions): Promise<void> {
   const configuredSteps = cfg.get<number>('agent.maxSteps', 0);
   const maxSteps = configuredSteps > 0 ? Math.min(10000, Math.max(1, configuredSteps)) : Number.POSITIVE_INFINITY;
   const maxAutoContinues = Math.min(20, Math.max(0, cfg.get<number>('agent.maxAutoContinues', 8) || 8));
-  const maxNoProgressRounds = Math.min(20, Math.max(1, cfg.get<number>('agent.maxNoProgressRounds', 3) || 3));
+  // Default 6: only consecutive identical tool+args stall the loop (not every terminal call).
+  const maxNoProgressRounds = Math.min(20, Math.max(2, cfg.get<number>('agent.maxNoProgressRounds', 6) || 6));
   const guard = new ProgressGuard({ maxNoProgressRounds, detectRepeatedTools: cfg.get<boolean>('agent.detectRepeatedTools', true) });
   const tools = buildAgentTools(cfg.get<boolean>('agent.enableTerminal', true));
   const system = ['You are Su Agent inside the su editor. Inspect and edit only inside the workspace. Use replace_in_file for small edits. Terminal commands require user confirmation. Keep calling tools until the request is fully done. Keep/Reject is asynchronous. Reply in the user language. ' + SU_REPLY_FORMAT_HINT, ...(opts.continueUntilDone ? [PLAN_CONTINUE_SYSTEM] : []), ...(opts.systemExtras || [])].join('\n\n');
@@ -55,12 +56,48 @@ export async function runAgent(opts: AgentRunOptions): Promise<void> {
         if (opts.signal?.aborted) throw new Error('已停止生成');
         toolSteps++; const name = call.function.name; const args = call.function.arguments || '{}'; opts.onEvent({ type: 'tool', name, detail: `${name}…` });
         const output = await executeAgentTool(name, args, opts.diffs);
-        const guardResult = guard.observe({ name, args, result: output, changed: /^(write_file|replace_in_file)$/.test(name) && !/^ERROR:/i.test(output) });
-        opts.onEvent({ type: 'tool', name, detail: `${name}${guardResult.repeated ? ' · 检测到重复调用' : ''}\n${output.slice(0, 1200)}` });
-        messages.push({ role: 'tool', tool_call_id: call.id, content: output });
+        const guardResult = guard.observe({
+          name,
+          args,
+          result: output,
+          changed: /^(write_file|replace_in_file)$/.test(name) && !/^ERROR:/i.test(output),
+        });
+        let toolContent = output;
+        // Soft hint before hard pause so the model can change approach.
+        if (
+          !guardResult.noProgress &&
+          guardResult.consecutiveSame >= Math.max(2, maxNoProgressRounds - 1)
+        ) {
+          toolContent +=
+            '\n\n[su] Warning: the same tool+args was repeated several times with no file change. ' +
+            'Try a different path, query, or approach — do not repeat this exact call.';
+        }
+        opts.onEvent({
+          type: 'tool',
+          name,
+          detail: `${name}${guardResult.repeated ? ` · 相同调用×${guardResult.consecutiveSame}` : ''}\n${toolContent.slice(0, 1200)}`,
+        });
+        messages.push({ role: 'tool', tool_call_id: call.id, content: toolContent });
         if (output.includes(USER_FEEDBACK_ABORTED) || opts.signal?.aborted) throw new Error('已停止生成');
-        if (output.includes(USER_FEEDBACK_STOP)) { opts.onEvent({ type: 'assistant', text: '好的，已结束（未执行建议操作）。' }); opts.onEvent({ type: 'done', summary: '用户关闭建议卡片，任务结束。', reason: 'waiting_user' }); return; }
-        if (guardResult.noProgress) { opts.onEvent({ type: 'progress', text: `检测到连续 ${maxNoProgressRounds} 轮无有效进展，已暂停；已有改动已保留。`, progress: progress('paused', step + 1, '重复操作或无进展') }); opts.onEvent({ type: 'done', summary: '任务已暂停：检测到重复操作或无有效进展。', reason: 'no_progress' }); return; }
+        if (output.includes(USER_FEEDBACK_STOP)) {
+          opts.onEvent({ type: 'assistant', text: '好的，已结束（未执行建议操作）。' });
+          opts.onEvent({ type: 'done', summary: '用户关闭建议卡片，任务结束。', reason: 'waiting_user' });
+          return;
+        }
+        if (guardResult.noProgress) {
+          opts.onEvent({
+            type: 'progress',
+            text: `连续 ${guardResult.consecutiveSame} 次相同工具调用且无文件改动，已暂停（可点「继续」换思路再跑）。已有改动已保留。`,
+            progress: progress('paused', step + 1, '相同调用死循环'),
+          });
+          opts.onEvent({
+            type: 'done',
+            summary:
+              '任务已暂停：检测到连续相同工具调用且无有效进展。可点「继续」让 Agent 换思路接着做。',
+            reason: 'no_progress',
+          });
+          return;
+        }
       }
       continue;
     }
