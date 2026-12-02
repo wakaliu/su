@@ -1,18 +1,22 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Deep-merge branding/product.overlay.json into vendor/vscode/product.json
+  Apply the branding overlay and su release version to vendor/vscode/product.json.
 #>
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $ProductPath = Join-Path $Root 'vendor/vscode/product.json'
 $OverlayPath = Join-Path $Root 'branding/product.overlay.json'
+$VersionPath = Join-Path $Root 'branding/version.json'
 
 if (-not (Test-Path $ProductPath)) {
   throw "Missing $ProductPath — run bootstrap.ps1 first"
 }
 if (-not (Test-Path $OverlayPath)) {
   throw "Missing $OverlayPath"
+}
+if (-not (Test-Path $VersionPath)) {
+  throw "Missing $VersionPath"
 }
 
 function ConvertTo-Hashtable($Object) {
@@ -71,6 +75,13 @@ $product['win32arm64UserAppId'] = '{{D6A0E4C3-9F5B-6C13-B04E-8F7D0B2C3E5A}'
 $product['win32arm64AppId'] = '{{E7B1F5D4-0A6C-7D24-C15F-9A8E1C3D4F6B}'
 # OSS: skip MS Appx/context-menu Inno defs that need internal product fields.
 $product['quality'] = 'oss'
+
+# [su] Keep the display version separate from Code-OSS extension compatibility.
+$version = (Get-Content -LiteralPath $VersionPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+if ($version -isnot [string] -or [string]::IsNullOrWhiteSpace($version)) {
+  throw "Expected a non-empty version string in $VersionPath"
+}
+$product['suVersion'] = $version.Trim()
 $product['darwinBundleIdentifier'] = 'com.su.editor'
 $product['darwinBundleDisplayName'] = 'su'
 $product['darwinBundleName'] = 'su'

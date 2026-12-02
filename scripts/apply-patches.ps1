@@ -165,4 +165,35 @@ if ([System.IO.File]::ReadAllText($workbenchIcon) -cne $suIconContent) {
   Write-Host "==> applied patch 0004-workbench-icon -> code-icon.svg"
 }
 
+# --- 0005: use the su display version in the desktop About dialog ---
+function Set-ProductVersionPatch {
+  param([string]$RelativePath, [string]$Anchor, [string]$Replacement)
+  $target = Join-Path $Vendor $RelativePath
+  if (-not (Test-Path $target)) {
+    throw "Patch 0005 failed: expected upstream file missing: $target"
+  }
+  $content = [System.IO.File]::ReadAllText($target)
+  if ($content.Contains("`r`n")) {
+    $Replacement = $Replacement.Replace("`n", "`r`n")
+  }
+  if ($content.Contains($Replacement)) { return }
+  $index = $content.IndexOf($Anchor, [System.StringComparison]::Ordinal)
+  if ($index -lt 0) {
+    throw "Patch 0005 failed: could not locate anchor in $target"
+  }
+  $updated = $content.Remove($index, $Anchor.Length).Insert($index, $Replacement)
+  Set-FileUtf8NoBom -Path $target -Content $updated
+  Write-Host "==> applied patch 0005-product-version -> $RelativePath"
+}
+
+Set-ProductVersionPatch -RelativePath 'src/vs/base/common/product.ts' `
+  -Anchor 'export interface IProductConfiguration {' `
+  -Replacement ('export interface IProductConfiguration {' + "`n`t" + 'readonly suVersion?: string; // [su] Release version shown in About; not the extension engine version.')
+Set-ProductVersionPatch -RelativePath 'src/vs/platform/dialogs/electron-browser/dialog.ts' `
+  -Anchor 'let version = productService.version;' `
+  -Replacement 'let version = productService.suVersion ?? productService.version; // [su] Display the su release version.'
+Set-ProductVersionPatch -RelativePath 'src/vs/workbench/browser/parts/dialogs/dialog.ts' `
+  -Anchor "productService.version || 'Unknown'," `
+  -Replacement "(productService.suVersion ?? productService.version) || 'Unknown', // [su] Display the su release version."
+
 Write-Host "==> apply-patches done"
