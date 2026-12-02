@@ -7,7 +7,7 @@ import {
 } from '../config';
 import { friendlyChatError, type ChatMessage } from '../openaiClient';
 import { promptAndSetApiKey } from '../secrets';
-import { runAgent } from '../agent/agentRunner';
+import { looksLikeTaskComplete, runAgent } from '../agent/agentRunner';
 import { DiffReviewService } from '../agent/diffReview';
 import {
   resetTerminalSessionPermissions,
@@ -969,6 +969,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
+    // Typing "Build" / "继续" after a plan draft should resume Agent — not sit in Plan chat.
+    const draftMd = this.activeSession.planDraft?.markdown;
+    if (draftMd && !hasAtt) {
+      if (/^(build|开始(执行|构建)|执行计划)\b/i.test(trimmed)) {
+        await this.buildPlan(draftMd);
+        return;
+      }
+      if (/^(继续|continue|接着(做|干|执行)|继续执行)\b/i.test(trimmed)) {
+        await this.continuePausedAgent();
+        return;
+      }
+    }
+
     await this.setMode(mode);
     if (modelPickFromUi !== undefined) {
       await this.setModelPick(modelPickFromUi);
@@ -1367,6 +1380,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.history = [...this.history, { role: 'assistant', content: assistant }];
       await this.saveHistory();
       this.post({ type: 'assistantDone' });
+      // Plan Build falsely ending as "completed" with a status-only reply — still offer Continue.
+      if (
+        continueUntilDone &&
+        endReason === 'completed' &&
+        assistant &&
+        !looksLikeTaskComplete(assistant)
+      ) {
+        endReason = 'max_auto_continues';
+      }
       if (
         endReason === 'no_progress' ||
         endReason === 'max_steps' ||
@@ -1679,8 +1701,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     .plan-card .plan-actions button.primary {
       background: var(--btn-bg); color: var(--btn-fg); border-color: transparent; font-weight: 600;
     }
-    .plan-card.built { opacity: 0.85; }
-    .plan-card.built .plan-actions { display: none; }
+    .plan-card.building { opacity: 0.9; }
+    .plan-card.building .plan-actions { opacity: 0.55; pointer-events: none; }
     .diff-bar {
       display: none; gap: 6px; flex-wrap: wrap; padding: 6px 10px; border-top: 1px solid var(--border);
       background: color-mix(in srgb, var(--btn-bg) 12%, var(--bg));
@@ -2461,8 +2483,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           hint.textContent = '计划内容不能为空。';
           return;
         }
-        card.classList.add('built');
-        hint.textContent = '已提交 Build → Agent 执行中…';
+        card.classList.add('building');
+        hint.textContent = '已提交 Build → Agent 执行中…（未完成时可再点 Build / 继续）';
         setMode('agent');
         vscode.postMessage({ type: 'buildPlan', markdown: md });
       });
@@ -3220,7 +3242,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           showPlanCard(msg);
           break;
         case 'planCardSync': {
-          const cards = thread.querySelectorAll('.plan-card:not(.built)');
+          const cards = thread.querySelectorAll('.plan-card');
           const card = cards[cards.length - 1];
           if (card) {
             const ta = card.querySelector('textarea.plan-body');
@@ -3235,10 +3257,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'stopped':
           finishAssistantMarkdown();
           setStreaming(false);
+          thread.querySelectorAll('.plan-card.building').forEach((el) => el.classList.remove('building'));
           break;
         case 'agentPaused': {
           clearEmpty();
           messageCount++;
+          setStreaming(false);
+          thread.querySelectorAll('.plan-card.building').forEach((el) => el.classList.remove('building'));
           setLiveProgress('任务已暂停 — 可点继续', false);
           const card = document.createElement('div');
           card.className = 'msg pause-card';
@@ -3247,7 +3272,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           title.textContent = '⏸ 任务已暂停（未完成）';
           const body = document.createElement('div');
           body.className = 'pause-body';
-          body.textContent = msg.summary || '检测到可能的重复操作。已有改动已保留，可继续或结束。';
+          body.textContent = msg.summary || '计划尚未跑完。已有改动已保留，可继续或结束。';
           const actions = document.createElement('div');
           actions.className = 'pause-actions';
           const bGo = document.createElement('button');
@@ -3261,14 +3286,30 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             setMode('agent');
             vscode.postMessage({ type: 'continueAgent' });
           });
+          const bRebuild = document.createElement('button');
+          bRebuild.type = 'button';
+          bRebuild.textContent = '再次 Build';
+          bRebuild.addEventListener('click', () => {
+            if (streaming) return;
+            card.classList.add('done');
+            const planBody = thread.querySelector('.plan-card textarea.plan-body');
+            const md = planBody ? (planBody.value || '').trim() : '';
+            if (!md) {
+              body.textContent = '找不到计划正文，请在计划卡里点 Build。';
+              return;
+            }
+            setMode('agent');
+            vscode.postMessage({ type: 'buildPlan', markdown: md });
+          });
           const bStop = document.createElement('button');
           bStop.type = 'button';
           bStop.textContent = '结束';
           bStop.addEventListener('click', () => {
             card.classList.add('done');
-            body.textContent = '已结束本轮。需要时再发新消息即可。';
+            body.textContent = '已结束本轮。需要时再发新消息或点计划卡 Build。';
           });
           actions.appendChild(bGo);
+          actions.appendChild(bRebuild);
           actions.appendChild(bStop);
           card.appendChild(title);
           card.appendChild(body);

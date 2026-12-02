@@ -40,7 +40,8 @@ export async function runAgent(opts: AgentRunOptions): Promise<void> {
   const system = ['You are Su Agent inside the su editor. Inspect and edit only inside the workspace. Use replace_in_file for small edits. Terminal commands require user confirmation. Keep calling tools until the request is fully done. Keep/Reject is asynchronous. Reply in the user language. ' + SU_REPLY_FORMAT_HINT, ...(opts.continueUntilDone ? [PLAN_CONTINUE_SYSTEM] : []), ...(opts.systemExtras || [])].join('\n\n');
   const messages: ChatMessage[] = [{ role: 'system', content: system }, ...opts.history.filter((m) => (m.role === 'user' || m.role === 'assistant') && (typeof m.content === 'string' || m.content === null)).slice(-20), { role: 'user', content: opts.userContent }];
   const timeoutSec = Math.max(1, Math.round(opts.timeoutMs / 1000));
-  let autoContinues = 0, toolSteps = 0, toolsUsed = false;
+  let autoContinues = 0;
+  let toolSteps = 0;
   const progress = (phase: AgentPhase, round: number, summary: string): AgentProgress => ({ phase, round, toolSteps, summary, elapsedMs: 0, pendingDiffs: opts.diffs.size });
 
   for (let step = 0; step < maxSteps; step++) {
@@ -51,7 +52,7 @@ export async function runAgent(opts: AgentRunOptions): Promise<void> {
     let result: Awaited<ReturnType<typeof completeChatWithTools>>;
     try { result = await completeChatWithTools({ baseUrl: opts.baseUrl, apiKey: opts.apiKey, model: opts.model, timeoutMs: opts.timeoutMs, messages, tools, signal: opts.signal }); } finally { clearInterval(heartbeat); }
     if (result.tool_calls?.length) {
-      toolsUsed = true; messages.push({ role: 'assistant', content: result.content || null, tool_calls: result.tool_calls });
+      messages.push({ role: 'assistant', content: result.content || null, tool_calls: result.tool_calls });
       for (const call of result.tool_calls) {
         if (opts.signal?.aborted) throw new Error('已停止生成');
         toolSteps++; const name = call.function.name; const args = call.function.arguments || '{}'; opts.onEvent({ type: 'tool', name, detail: `${name}…` });
@@ -102,9 +103,48 @@ export async function runAgent(opts: AgentRunOptions): Promise<void> {
       continue;
     }
     const text = result.content || '（无文本回复）';
-    const nudge = !!opts.continueUntilDone && autoContinues < maxAutoContinues && toolsUsed && !looksLikeTaskComplete(text) && (looksLikePausedForUser(text) || opts.diffs.size > 0 || autoContinues === 0);
-    if (nudge) { autoContinues++; messages.push({ role: 'assistant', content: text }, { role: 'user', content: '请继续执行剩余步骤与验收项，不要等待继续或 Keep/Reject，完成后明确说明计划已完成。' }); opts.onEvent({ type: 'assistant', text: `${text}\n\n---` }); opts.onEvent({ type: 'progress', text: `计划尚未完成，自动继续（${autoContinues}/${maxAutoContinues}）…` }); continue; }
-    opts.onEvent({ type: 'assistant', text }); opts.onEvent({ type: 'done', summary: opts.diffs.size ? `完成。有 ${opts.diffs.size} 个文件待 Keep/Reject。` : '完成。', reason: 'completed', progress: progress('completed', step + 1, '任务完成') }); return;
+    // Plan Build: keep going until the model clearly says the plan is complete.
+    // Do not require toolsUsed / diffs /「请继续」— status-only replies used to end the turn early.
+    if (opts.continueUntilDone && !looksLikeTaskComplete(text) && autoContinues < maxAutoContinues) {
+      autoContinues++;
+      messages.push({ role: 'assistant', content: text });
+      messages.push({
+        role: 'user',
+        content:
+          '计划尚未完成。请立即用工具继续执行剩余步骤与验收项，不要只做状态汇报，不要等我说「继续」或等 Keep/Reject。' +
+          '全部完成后明确写「计划已完成」。',
+      });
+      opts.onEvent({ type: 'assistant', text: `${text}\n\n---` });
+      opts.onEvent({
+        type: 'progress',
+        text: `计划尚未完成，自动继续（${autoContinues}/${maxAutoContinues}）…`,
+        progress: progress('planning', step + 1, '自动续跑'),
+      });
+      continue;
+    }
+    if (opts.continueUntilDone && !looksLikeTaskComplete(text)) {
+      opts.onEvent({ type: 'assistant', text });
+      opts.onEvent({
+        type: 'done',
+        summary: `计划尚未完成（已达自动续跑上限 ${maxAutoContinues}）。可点「继续」接着执行；已有改动已保留。`,
+        reason: 'max_auto_continues',
+        progress: progress('paused', step + 1, '自动续跑用尽'),
+      });
+      return;
+    }
+    opts.onEvent({ type: 'assistant', text });
+    opts.onEvent({
+      type: 'done',
+      summary: opts.diffs.size ? `完成。有 ${opts.diffs.size} 个文件待 Keep/Reject。` : '完成。',
+      reason: 'completed',
+      progress: progress('completed', step + 1, '任务完成'),
+    });
+    return;
   }
-  opts.onEvent({ type: 'done', summary: `已暂停：达到最大工具步数（${maxSteps}），已有改动已保留。`, reason: 'max_steps', progress: progress('paused', 0, '达到工具步数上限') });
+  opts.onEvent({
+    type: 'done',
+    summary: `已暂停：达到最大工具步数（${maxSteps}），已有改动已保留。`,
+    reason: 'max_steps',
+    progress: progress('paused', 0, '达到工具步数上限'),
+  });
 }
